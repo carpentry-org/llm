@@ -179,11 +179,12 @@ Use `LlmStream.poll-event` to receive these events. Returns
   (ChunkDone [])
   (ChunkSkip []))
 
-; Internal: the stop reason and token counts a single line reports, if any.
+; Internal: the stop reason, token counts and error a line reports, if any.
 (deftype StreamMeta
   [stop-reason (Maybe String)
    input-tokens (Maybe Int)
-   output-tokens (Maybe Int)])
+   output-tokens (Maybe Int)
+   error (Maybe LLMError)])
 
 (doc ProviderConfig "configuration for an LLM provider.
 
@@ -568,27 +569,19 @@ array of content parts (OpenAI format).")
 
 (defn llm-api-error [code typ msg] (Result.Error (LLMError.Api code typ msg)))
 
-(defn llm-parse-error-body [code body type-path msg-path]
-  (match (llm-json-parse body)
-    (Result.Success j)
-      (llm-api-error code (llm-json-str &j type-path) (llm-json-str &j msg-path))
-    _ (llm-api-error code @"unknown" @body)))
+(defn llm-json-error [provider code j]
+  (if (= provider "ollama")
+    ; Ollama errors are just `{"error": "message"}` with no structured type
+    (LLMError.Api code @"error" (llm-json-str j &[@"error"]))
+    (let [type-key (if (= provider "gemini") @"status" @"type")]
+      (LLMError.Api code
+                    (llm-json-str j &[@"error" type-key])
+                    (llm-json-str j &[@"error" @"message"])))))
 
 (defn llm-parse-error [provider code body]
-  (cond
-    (= provider "openai")
-    (llm-parse-error-body code body &[@"error" @"type"] &[@"error" @"message"])
-    (= provider "anthropic")
-    (llm-parse-error-body code body &[@"error" @"type"] &[@"error" @"message"])
-    (= provider "ollama")
-    ; Ollama errors are just `{"error": "message"}` with no structured type
-    (match (llm-json-parse body)
-      (Result.Success j)
-        (llm-api-error code @"error" (llm-json-str &j &[@"error"]))
-      _ (llm-api-error code @"unknown" @body))
-    (= provider "gemini")
-    (llm-parse-error-body code body &[@"error" @"status"] &[@"error" @"message"])
-    (llm-api-error code @"unknown" @body)))
+  (match (llm-json-parse body)
+    (Result.Success j) (Result.Error (llm-json-error provider code &j))
+    _ (llm-api-error code @"unknown" @body)))
 
 (defn llm-json-int [j keys]
   (match (JSON.get-in j keys)
@@ -610,6 +603,24 @@ array of content parts (OpenAI format).")
 
 (defn llm-json-maybe-str [j keys]
   (match (JSON.get-in j keys) (Maybe.Just v) (JSON.as-str &v) _ (Maybe.Nothing)))
+
+; the status an error inside a 200 stream stands for
+(defn llm-stream-error-status [e]
+  (match (llm-json-maybe-int e &[@"code"])
+    (Maybe.Just code) code
+    _ (if (= &(llm-json-str e &[@"type"]) "overloaded_error") 529 500)))
+
+; some OpenAI-compatible servers send a plain string, as Ollama does
+(defn llm-stream-error [provider j]
+  (let [e (Maybe.from (JSON.get j "error") (JSON.Null))]
+    (match-ref &e
+      (JSON.Obj _)
+        (Maybe.Just (llm-json-error provider (llm-stream-error-status &e) j))
+      (JSON.Str msg)
+        (if (String.empty? msg)
+          (Maybe.Nothing)
+          (Maybe.Just (llm-json-error "ollama" 500 j)))
+      _ (Maybe.Nothing))))
 
 (defn llm-byte-starts-with? [s sub]
   (let [n (String.length sub)]
@@ -826,7 +837,8 @@ array of content parts (OpenAI format).")
       (StreamMeta.init
         (llm-json-maybe-str &j &[@"choices" @"0" @"finish_reason"])
         (llm-json-maybe-int &j &[@"usage" @"prompt_tokens"])
-        (llm-json-maybe-int &j &[@"usage" @"completion_tokens"])))))
+        (llm-json-maybe-int &j &[@"usage" @"completion_tokens"])
+        (llm-stream-error "openai" &j)))))
 
 (defmodule Anthropic
   (hidden system-text)
@@ -1035,7 +1047,8 @@ array of content parts (OpenAI format).")
       (StreamMeta.init
         (llm-json-maybe-str &j &[@"delta" @"stop_reason"])
         (llm-json-maybe-int &usage &[@"input_tokens"])
-        (llm-json-maybe-int &usage &[@"output_tokens"])))))
+        (llm-json-maybe-int &usage &[@"output_tokens"])
+        (llm-stream-error "anthropic" &j)))))
 
 (defmodule Ollama
   (hidden body)
@@ -1181,7 +1194,8 @@ array of content parts (OpenAI format).")
       (StreamMeta.init
         (llm-json-maybe-str &j &[@"done_reason"])
         (llm-json-maybe-int &j &[@"prompt_eval_count"])
-        (llm-json-maybe-int &j &[@"eval_count"])))))
+        (llm-json-maybe-int &j &[@"eval_count"])
+        (llm-stream-error "ollama" &j)))))
 
 (defn gemini-message-to-json [m]
   (match-ref (Message.role m)
@@ -1515,7 +1529,8 @@ array of content parts (OpenAI format).")
       (StreamMeta.init
         (llm-json-maybe-str &j &[@"candidates" @"0" @"finishReason"])
         (llm-json-maybe-int &j &[@"usageMetadata" @"promptTokenCount"])
-        (llm-json-maybe-int &j &[@"usageMetadata" @"candidatesTokenCount"])))))
+        (llm-json-maybe-int &j &[@"usageMetadata" @"candidatesTokenCount"])
+        (llm-stream-error "gemini" &j)))))
 
 (defn llm-known-provider? [name]
   (or (= name "openai")
@@ -1808,7 +1823,8 @@ with tool call support.
 
 `stop-reason`, `input-tokens` and `output-tokens` hold what `LLMResponse`
 would, filled in as the provider reports them; until then, or if the stream is
-cut off first, they are `\"\"` and `0`.
+cut off first, they are `\"\"` and `0`. `error` holds the failure that ended the
+stream early, if there was one; both pollers return `Nothing` either way.
 
 ```
 (match (LLM.chat-stream &config &req)
@@ -1837,7 +1853,8 @@ cut off first, they are `\"\"` and `0`.
    stream-done Bool
    stop-reason String
    input-tokens Int
-   output-tokens Int])
+   output-tokens Int
+   error (Maybe LLMError)])
 
 (defn llm-stream-extract-line [s]
   (let [buf (LlmStream.linebuf s)
@@ -1879,10 +1896,15 @@ cut off first, they are `\"\"` and `0`.
     (= provider "openai") (OpenAI.parse-stream-meta line)
     (= provider "anthropic") (Anthropic.parse-stream-meta line)
     (= provider "gemini") (Gemini.parse-stream-meta line)
-    (StreamMeta.init (Maybe.Nothing) (Maybe.Nothing) (Maybe.Nothing))))
+    (StreamMeta.init (Maybe.Nothing)
+                     (Maybe.Nothing)
+                     (Maybe.Nothing)
+                     (Maybe.Nothing))))
 
 (defn llm-stream-record-meta [s line]
   (let-do [m (llm-stream-parse-meta (LlmStream.provider s) line)]
+    ; first, since OpenRouter sends finish_reason "error" next to the error
+    (match-ref (StreamMeta.error &m) (Maybe.Just e) (llm-stream-fail s @e) _ ())
     (match-ref (StreamMeta.stop-reason &m)
       (Maybe.Just r) (LlmStream.set-stop-reason! s @r)
       _ ())
@@ -1906,6 +1928,21 @@ cut off first, they are `\"\"` and `0`.
       (LlmStream.set-tc-name! s @"")
       (LlmStream.set-tc-args! s @""))))
 
+; ends the stream; a tool call with no stop reason after it may be cut short
+(defn llm-stream-fail [s err]
+  (do
+    (when (String.empty? (LlmStream.stop-reason s)) (LlmStream.set-tc-id! s @""))
+    (llm-finalize-pending-tc s)
+    (LlmStream.set-error! s (Maybe.Just err))
+    (LlmStream.set-stream-done! s true)))
+
+; a connection lost after the stop reason took nothing from the answer
+(defn llm-stream-record-cut [s]
+  (when (String.empty? (LlmStream.stop-reason s))
+    (match-ref (ResponseStream.error (LlmStream.rs s))
+      (Maybe.Just e) (llm-stream-fail s (LLMError.Transport @e))
+      _ ())))
+
 (defn llm-dequeue-event [s]
   (let-do [evt @(Array.unsafe-nth (LlmStream.pending s) 0)
            rest (the (Array StreamEvent) [])]
@@ -1916,29 +1953,40 @@ cut off first, they are `\"\"` and `0`.
     evt))
 
 (defmodule LlmStream
+  (doc error "returns the `LLMError` that ended the stream early, or `Nothing`
+while the stream is fine and after a normal end. It is an `Api` if the provider
+sent an error in the stream, and a `Transport` if the connection failed before
+the provider gave a stop reason. A response that just ends early is no error,
+but leaves `stop-reason` at `\"\"`.
+
+The HTTP status was 200 by then, so an `Api` carries the error's own numeric
+code if it has one, else 529 for an `overloaded_error` and 500 for any other.")
+
   (doc poll
-    "returns the next token from the LLM stream, or `Nothing` when complete.
-For text-only streaming. Use `poll-event` for streaming with tool call
-support.
+    "returns the next token from the LLM stream, or `Nothing` once it has ended;
+`error` says whether it failed. For text-only streaming. Use `poll-event` for
+streaming with tool call support.
 
 A provider chunk carrying several text parts (Gemini) yields them joined in
 wire order, tagged with `soh-prefix` only when every one of them is a thought.
 Use `poll-event` to keep reasoning and answer text apart.")
   (defn poll [s]
     (let-do [result (Maybe.Nothing)
-             done false]
+             done (Maybe.just? (error s))]
       (while (and (not done) (Maybe.nothing? &result))
         (match (llm-stream-extract-line s)
           (Maybe.Just line)
             (let [trimmed (String.trim &line)]
               (when-do (> (String.length &trimmed) 0)
                 (llm-stream-record-meta s &trimmed)
-                (match (llm-stream-parse-line (provider s) &trimmed)
-                  (Maybe.Just tok) (set! result (Maybe.Just tok))
-                  (Maybe.Nothing) ())))
+                (if (Maybe.just? (error s))
+                  (set! done true)
+                  (match (llm-stream-parse-line (provider s) &trimmed)
+                    (Maybe.Just tok) (set! result (Maybe.Just tok))
+                    (Maybe.Nothing) ()))))
           (Maybe.Nothing)
             (match (ResponseStream.poll (rs s))
-              (Maybe.Nothing) (set! done true)
+              (Maybe.Nothing) (do (llm-stream-record-cut s) (set! done true))
               (Maybe.Just chunk)
                 (LlmStream.set-linebuf! s
                                         (String.concat &[@(LlmStream.linebuf s)
@@ -1958,7 +2006,9 @@ Gemini does not provide tool call IDs, so `ToolCall` values from Gemini
 streams will have an empty string as their ID.
 
 Once it returns `Nothing`, `stop-reason`, `input-tokens` and `output-tokens`
-say why the response ended and what it cost.
+say why the response ended and what it cost, and `error` whether it failed. If
+it did, the tool call it was receiving is dropped, as its arguments may be cut
+short.
 
 ```
 (while-do true
@@ -1981,9 +2031,11 @@ say why the response ended and what it cost.
         (match (llm-stream-extract-line s)
           (Maybe.Just line)
             (let [trimmed (String.trim &line)]
-              (when (> (String.length &trimmed) 0)
-                (let-do [chunks (llm-stream-parse-event (provider s) &trimmed)]
-                  (llm-stream-record-meta s &trimmed)
+              (when-do (> (String.length &trimmed) 0)
+                (llm-stream-record-meta s &trimmed)
+                (let-do [chunks (if (Maybe.just? (error s))
+                           []
+                           (llm-stream-parse-event (provider s) &trimmed))]
                   (for [ci 0 (Array.length &chunks)]
                     (match-ref (Array.unsafe-nth &chunks ci)
                       (StreamChunk.ChunkText tok)
@@ -2015,6 +2067,7 @@ say why the response ended and what it cost.
             (match (ResponseStream.poll (rs s))
               (Maybe.Nothing)
                 (do
+                  (llm-stream-record-cut s)
                   (llm-finalize-pending-tc s)
                   (if (> (Array.length (pending s)) 0)
                     (set! result (Maybe.Just (llm-dequeue-event s)))
@@ -2031,8 +2084,8 @@ say why the response ended and what it cost.
 (defmodule LLM
   (doc chat-stream-with-retry "sends a streaming chat request, retrying failures
 according to `policy`. Only the initial response counts: once a stream is
-handed back, a failure mid-stream is the caller's to handle. See `chat-stream`
-for the return value.")
+handed back, a failure mid-stream is the caller's to handle, and
+`LlmStream.error` reports it. See `chat-stream` for the return value.")
   (defn chat-stream-with-retry [config req policy]
     (let [name (ProviderConfig.name config)]
       (if (not (llm-known-provider? name))
@@ -2044,7 +2097,18 @@ for the return value.")
           (match (llm-stream-with-retry policy name config &url &body)
             (Result.Success rs)
               (Result.Success
-                (LlmStream.init rs @"" @name @"" @"" @"" [] false @"" 0 0))
+                (LlmStream.init rs
+                                @""
+                                @name
+                                @""
+                                @""
+                                @""
+                                []
+                                false
+                                @""
+                                0
+                                0
+                                (Maybe.Nothing)))
             (Result.Error e) (Result.Error e))))))
 
   (doc chat-stream "sends a streaming chat request and returns an `LlmStream`.

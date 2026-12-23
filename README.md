@@ -52,15 +52,20 @@ constructor:
         (match (LlmStream.poll &stream)
           (Maybe.Nothing) (break)
           (Maybe.Just tok) (IO.print &tok)))
-      (println* "\n" (LlmStream.stop-reason &stream)
-                ", " @(LlmStream.output-tokens &stream) " tokens")
+      (match-ref (LlmStream.error &stream)
+        (Maybe.Just e) (IO.errorln &(LLMError.str e))
+        (Maybe.Nothing)
+          (println* "\n" (LlmStream.stop-reason &stream)
+                    ", " @(LlmStream.output-tokens &stream) " tokens"))
       (LlmStream.close stream))
   (Result.Error e) (IO.errorln &(LLMError.str &e)))
 ```
 
 Once the stream ends, `LlmStream.stop-reason`, `input-tokens` and
-`output-tokens` hold the same values `LLMResponse` would; they stay `""` and `0`
-if the stream is cut off before the provider sends them.
+`output-tokens` hold the same values `LLMResponse` would. `LlmStream.error` is
+set if the provider sent an error or the connection failed before the stop
+reason. A response that just ends early sets no error, but leaves `stop-reason`
+at `""`.
 
 ### Streaming with tool calls
 
@@ -256,6 +261,7 @@ applies per request, not to the loop as a whole.
 | `LlmStream.stop-reason stream` | Why the response ended, as in `LLMResponse` (`""` until reported) |
 | `LlmStream.input-tokens stream` | Prompt tokens, as in `LLMResponse` (`0` until reported) |
 | `LlmStream.output-tokens stream` | Generated tokens, as in `LLMResponse` (`0` until reported) |
+| `LlmStream.error stream` | `(Maybe LLMError)` — what ended the stream early, `Nothing` if nothing did |
 | `LLM.embed config req` | Generate embeddings. Returns `(Result EmbeddingResponse LLMError)` |
 | `LLM.chat-with-retry config req policy` | `chat`, retrying per the `RetryPolicy` |
 | `LLM.chat-loop-with-retry config model msgs max-tokens temp tools handler max-iters policy` | `chat-loop`, retrying each request |
