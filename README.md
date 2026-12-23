@@ -63,9 +63,9 @@ constructor:
 
 Once the stream ends, `LlmStream.stop-reason`, `input-tokens` and
 `output-tokens` hold the same values `LLMResponse` would. `LlmStream.error` is
-set if the provider sent an error or the connection failed before the stop
-reason. A response that just ends early sets no error, but leaves `stop-reason`
-at `""`.
+set if the provider sent an error or the connection failed before the answer was
+complete. A response that just ends early sets no error, but leaves
+`stop-reason` at `""`.
 
 ### Streaming with tool calls
 

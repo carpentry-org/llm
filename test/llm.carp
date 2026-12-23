@@ -3345,9 +3345,12 @@ data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_0\",\
     "a cut between the stop reason and [DONE] keeps the tool call and is no error")
 
   (assert-equal test
-    &(same-outcomes "text:Hello | text: there | stop:length error:none")
-    &(cut-outcomes "openai" &(openai-text-wire))
-    "a cut after [DONE] is no error")
+    &(same-outcomes "text:Hi | stop: error:none")
+    &(cut-outcomes "openai"
+                   "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}
+data: [DONE]
+")
+    "a cut after [DONE] is no error, even without a stop reason")
 
   (assert-equal test
     &[@"text:Checking. | tool:get_weather:{} | stop:tool_use error:none"

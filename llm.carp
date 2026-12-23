@@ -632,6 +632,11 @@ array of content parts (OpenAI format).")
       (Maybe.Just (String.byte-slice line start (String.length line))))
     (Maybe.Nothing)))
 
+(defn llm-sse-done? [line]
+  (match (llm-sse-data line)
+    (Maybe.Just s) (llm-byte-starts-with? &s "[DONE]")
+    _ false))
+
 (defn llm-sse-json [line]
   (match (llm-sse-data line)
     (Maybe.Just s) (Result.from-success (JSON.parse &s) (JSON.Null))
@@ -1936,9 +1941,10 @@ stream early, if there was one; both pollers return `Nothing` either way.
     (LlmStream.set-error! s (Maybe.Just err))
     (LlmStream.set-stream-done! s true)))
 
-; a connection lost after the stop reason took nothing from the answer
+; a connection lost after the end of the answer took nothing from it
 (defn llm-stream-record-cut [s]
-  (when (String.empty? (LlmStream.stop-reason s))
+  (when (and (not @(LlmStream.stream-done s))
+             (String.empty? (LlmStream.stop-reason s)))
     (match-ref (ResponseStream.error (LlmStream.rs s))
       (Maybe.Just e) (llm-stream-fail s (LLMError.Transport @e))
       _ ())))
@@ -1956,8 +1962,8 @@ stream early, if there was one; both pollers return `Nothing` either way.
   (doc error "returns the `LLMError` that ended the stream early, or `Nothing`
 while the stream is fine and after a normal end. It is an `Api` if the provider
 sent an error in the stream, and a `Transport` if the connection failed before
-the provider gave a stop reason. A response that just ends early is no error,
-but leaves `stop-reason` at `\"\"`.
+the answer was complete. A response that just ends early is no error, but leaves
+`stop-reason` at `\"\"`.
 
 The HTTP status was 200 by then, so an `Api` carries the error's own numeric
 code if it has one, else 529 for an `overloaded_error` and 500 for any other.")
@@ -1979,6 +1985,8 @@ Use `poll-event` to keep reasoning and answer text apart.")
             (let [trimmed (String.trim &line)]
               (when-do (> (String.length &trimmed) 0)
                 (llm-stream-record-meta s &trimmed)
+                (when (llm-sse-done? &trimmed)
+                  (LlmStream.set-stream-done! s true))
                 (if (Maybe.just? (error s))
                   (set! done true)
                   (match (llm-stream-parse-line (provider s) &trimmed)
