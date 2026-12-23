@@ -28,7 +28,7 @@
 (defn retry-after-response [v]
   (Response.set-headers (headerless-response) {@"Retry-After" [@v]}))
 
-(defn make-test-response-stream [payload done]
+(defn make-test-response-stream [payload chunked done]
   (let-do [listener (match (TcpListener.bind &@"127.0.0.1" 0)
              (Result.Success l) l)
            port (TcpListener.local-port &listener)
@@ -42,7 +42,7 @@
                          @""
                          0
                          (Maybe.Nothing)
-                         false
+                         chunked
                          -1
                          done
                          (Maybe.Nothing)
@@ -54,8 +54,8 @@
                                         (the (Map String (Array String)) {})
                                         @""))))
 
-(defn make-test-llm-stream [provider linebuf]
-  (LlmStream.init (make-test-response-stream "" true)
+(defn make-llm-stream-on [rs provider linebuf]
+  (LlmStream.init rs
                   linebuf
                   @provider
                   @""
@@ -65,10 +65,24 @@
                   false
                   @""
                   0
-                  0))
+                  0
+                  (Maybe.Nothing)))
+
+(defn make-test-llm-stream [provider linebuf]
+  (make-llm-stream-on (make-test-response-stream "" false true) provider linebuf))
+
+; the server hangs up without the chunk that ends a chunked body
+(defn make-cut-llm-stream [provider linebuf]
+  (make-llm-stream-on (make-test-response-stream "" true false) provider linebuf))
+
+(defn make-split-llm-stream [provider linebuf more]
+  (make-llm-stream-on
+    (make-test-response-stream more false false)
+    provider
+    linebuf))
 
 (defn drained-body [payload]
-  (let-do [rs (make-test-response-stream payload false)
+  (let-do [rs (make-test-response-stream payload false false)
            drained (Client.drain-stream &rs)]
     (ResponseStream.close rs)
     (Result.from-success drained @"")))
@@ -143,6 +157,51 @@
            out (Array.push-back (poll-tokens &s) (render-meta &s))]
     (LlmStream.close s)
     out))
+
+(defn render-end [s]
+  (String.concat
+    &[@"stop:"
+      @(LlmStream.stop-reason s)
+      @" error:"
+      (match-ref (LlmStream.error s)
+        (Maybe.Just e) (LLMError.str e)
+        (Maybe.Nothing) @"none")]))
+
+; polls on after the end, so whatever a later call reads shows up too
+(defn drain-to-end [s drain]
+  (let-do [out (String.join " | "
+                            &(Array.concat
+                              &[(~drain &s)
+                                (~drain &s)
+                                [(render-end &s)]
+                                (poll-events &s)
+                                (poll-tokens &s)]))]
+    (LlmStream.close s)
+    out))
+
+; what poll-event and poll make of the same stream, in that order
+(defn outcomes [provider wire]
+  [(drain-to-end (make-test-llm-stream provider @wire) &poll-events)
+   (drain-to-end (make-test-llm-stream provider @wire) &poll-tokens)])
+
+(defn cut-outcomes [provider wire]
+  [(drain-to-end (make-cut-llm-stream provider @wire) &poll-events)
+   (drain-to-end (make-cut-llm-stream provider @wire) &poll-tokens)])
+
+(defn split-outcomes [provider wire more]
+  [(drain-to-end (make-split-llm-stream provider @wire more) &poll-events)
+   (drain-to-end (make-split-llm-stream provider @wire more) &poll-tokens)])
+
+(defn same-outcomes [outcome] [@outcome @outcome])
+
+(defn stream-error-retryable? [provider wire]
+  (let-do [s (make-test-llm-stream provider @wire)
+           end (LlmStream.poll &s)
+           retry (match-ref (LlmStream.error &s)
+             (Maybe.Just e) (RetryPolicy.retryable? &(RetryPolicy.default) e)
+             (Maybe.Nothing) false)]
+    (LlmStream.close s)
+    (and (Maybe.nothing? &end) retry)))
 
 (defn openai-text-wire []
   @"data: {\"id\":\"chatcmpl-AzI6sqA1\",\"object\":\"chat.completion.chunk\",\"created\":1739185110,\"model\":\"gpt-4o-mini-2024-07-18\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\",\"refusal\":null},\"logprobs\":null,\"finish_reason\":null}],\"usage\":null}
@@ -337,6 +396,39 @@ data: {\"type\":\"message_stop\"}
 
 (defn sse [body]
   (String.concat &[@"data: " @body (String.from-chars &[\newline])]))
+
+(defn openai-error-line []
+  (sse
+    "{\"error\":{\"message\":\"The server had an error\",\"type\":\"server_error\",\"param\":null,\"code\":null}}"))
+
+(defn gemini-bare-error [] @"{
+  \"error\": {
+    \"code\": 503,
+    \"message\": \"The model is overloaded.\",
+    \"status\": \"UNAVAILABLE\"
+  }
+}
+")
+
+(defn openai-half-call []
+  (sse
+    "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"rm\",\"arguments\":\"{\\\"path\\\":\\\"/tmp\"}}]}}]}"))
+
+(defn openai-whole-call []
+  (String.concat
+    &[(openai-half-call)
+      @"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"/a\\\"}\"}}]}}]}
+data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}
+"]))
+
+(defn anthropic-error-line []
+  (sse
+    "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}"))
+
+(defn anthropic-half-call []
+  @"data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"rm\"}}
+data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"/tmp\"}}
+")
 
 (defn args-of [calls] (Array.copy-map &(fn [tc] @(ToolCall.arguments tc)) calls))
 
@@ -3156,6 +3248,203 @@ data: {\"type\":\"message_stop\"}
     &[@"stop:STOP in:51 out:5"]
     &(drain-tokens-meta "gemini" (gemini-tool-wire))
     "poll reports the stop of a Gemini functionCall stream")
+
+  (assert-equal test
+    &(same-outcomes
+      "text:Hi | stop: error:API error 529 (overloaded_error): Overloaded")
+    &(outcomes "anthropic"
+               &(String.concat
+                 &[@"data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}
+"
+                   (anthropic-error-line)
+                   @"data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"LATE\"}}
+"]))
+    "an Anthropic error event ends the stream as a 529")
+
+  (assert-equal test
+    &(same-outcomes
+      "text:Hi | stop: error:API error 500 (server_error): The server had an error")
+    &(outcomes "openai"
+               &(String.concat
+                 &[@"data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}
+" (openai-error-line) @"data: {\"choices\":[{\"delta\":{\"content\":\"LATE\"},\"finish_reason\":\"stop\"}]}
+"]))
+    "an OpenAI error event ends the stream as a 500")
+
+  (assert-equal test
+    &(same-outcomes
+      "text:Hi | stop: error:API error 503 (UNAVAILABLE): The model is overloaded.")
+    &(outcomes "gemini"
+               "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hi\"}]}}]}
+data: {\"error\":{\"code\":503,\"message\":\"The model is overloaded.\",\"status\":\"UNAVAILABLE\"}}
+data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"LATE\"}]}}]}
+")
+    "a Gemini error event ends the stream under its own code")
+
+  (assert-equal test
+    &[@"text:Hi | tool:ls:{} | stop: error:API error 503 (UNAVAILABLE): The model is overloaded."
+      @"text:Hi | stop: error:API error 503 (UNAVAILABLE): The model is overloaded."]
+    &(outcomes "gemini"
+               &(String.concat
+                 &[@"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hi\"},{\"functionCall\":{\"name\":\"ls\",\"args\":{}}}]}}]}
+"
+                   (gemini-bare-error)
+                   @"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"LATE\"}]}}]}
+"]))
+    "a Gemini error sent as bare JSON over several lines ends the stream too")
+
+  (assert-equal test
+    &(same-outcomes
+      "text:Hi | stop: error:API error 503 (UNAVAILABLE): The model is overloaded.")
+    &(split-outcomes "gemini"
+                     "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hi\"}]}}]}
+{
+  \"error\": {
+"
+                     "    \"code\": 503,
+    \"message\": \"The model is overloaded.\",
+    \"status\": \"UNAVAILABLE\"
+  }
+}")
+    "a bare Gemini error may come in two reads and without a last newline")
+
+  (assert-equal test
+    &[@"text:Hi | stop:STOP error:none"
+      @"text:Hi | stop:STOP error:API error 503 (UNAVAILABLE): The model is overloaded."]
+    &(outcomes "gemini"
+               &(String.concat
+                 &[@"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hi\"}]},\"finishReason\":\"STOP\"}]}
+"
+                   (gemini-bare-error)]))
+    "poll, which reads on after the finishReason, counts a bare Gemini error there")
+
+  (assert-equal test
+    &(same-outcomes
+      "text:Hi | text: there | text:! | stop: error:API error 503 (UNAVAILABLE): The model is overloaded.")
+    &(outcomes "gemini"
+               &(String.concat
+                 &[@"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hi\"}]}}]}
+{\"note\":{}}
+data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\" there\"}]}}]}
+{\"note\":
+data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"!\"}]}}]}
+"
+                   (gemini-bare-error)]))
+    "a bare Gemini object that is no error or not complete is skipped")
+
+  (assert-equal test
+    &(same-outcomes
+      "text:Hi | stop: error:API error 500 (error): the model runner stopped")
+    &(outcomes "ollama" "{\"message\":{\"content\":\"Hi\"},\"done\":false}
+{\"error\":\"the model runner stopped\"}
+{\"message\":{\"content\":\"LATE\"},\"done\":true,\"done_reason\":\"stop\"}
+")
+    "an Ollama error line ends the stream as a 500")
+
+  (assert-equal test
+    &(same-outcomes "stop: error:API error 500 (error): no free slot")
+    &(outcomes "openai"
+               &(sse
+                 "{\"error\":\"no free slot\",\"choices\":[{\"delta\":{\"content\":\"LATE\"}}]}"))
+    "a plain string is an error on the OpenAI wire too, and hides the rest of its chunk")
+
+  (assert-equal test
+    &(same-outcomes "text:Hi | stop:stop error:none")
+    &(outcomes "openai"
+               "data: {\"error\":null,\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}
+data: {\"error\":\"\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}
+data: [DONE]
+")
+    "a null or empty error is not an error")
+
+  (assert-equal test
+    &(same-outcomes
+      "stop: error:API error 500 (server_error): The server had an error")
+    &(outcomes "openai"
+               &(String.concat &[(openai-half-call) (openai-error-line)]))
+    "an error event drops an OpenAI tool call that is still arriving")
+
+  (assert-equal test
+    &(same-outcomes "stop: error:API error 529 (overloaded_error): Overloaded")
+    &(outcomes "anthropic"
+               &(String.concat &[(anthropic-half-call) (anthropic-error-line)]))
+    "an error event drops an Anthropic tool call that is still arriving")
+
+  (assert-equal test
+    &(same-outcomes "stop:error error:API error 429 (): Rate limit exceeded")
+    &(outcomes "openai"
+               &(String.concat
+                 &[(openai-half-call)
+                   (sse
+                     "{\"error\":{\"code\":429,\"message\":\"Rate limit exceeded\"},\"choices\":[{\"delta\":{\"content\":\"\"},\"finish_reason\":\"error\"}]}")]))
+    "the finish_reason of an OpenRouter error chunk does not complete a tool call")
+
+  (assert-equal test
+    &[@"tool:rm:{\"path\":\"/tmp/a\"} | stop:tool_calls error:API error 500 (server_error): The server had an error"
+      @"stop:tool_calls error:API error 500 (server_error): The server had an error"]
+    &(outcomes "openai"
+               &(String.concat &[(openai-whole-call) (openai-error-line)]))
+    "an error event after the stop reason counts, but keeps the finished tool call")
+
+  (assert-equal test
+    &(same-outcomes
+      "stop: error:malformed response: malformed chunked body: missing terminating zero-size chunk")
+    &(cut-outcomes "openai" &(openai-half-call))
+    "a cut drops an OpenAI tool call that is still arriving")
+
+  (assert-equal test
+    &(same-outcomes
+      "stop: error:malformed response: malformed chunked body: missing terminating zero-size chunk")
+    &(cut-outcomes "anthropic" &(anthropic-half-call))
+    "a cut drops an Anthropic tool call that is still arriving")
+
+  (assert-equal test
+    &[@"text:Hi | tool:ls:{} | stop: error:malformed response: malformed chunked body: missing terminating zero-size chunk"
+      @"text:Hi | stop: error:malformed response: malformed chunked body: missing terminating zero-size chunk"]
+    &(cut-outcomes "openai"
+                   &(String.concat
+                     &[@"data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}
+data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_0\",\"function\":{\"name\":\"ls\",\"arguments\":\"{}\"}}]}}]}
+" (openai-half-call)]))
+    "what was complete before a cut is delivered first")
+
+  (assert-equal test
+    &[@"tool:rm:{\"path\":\"/tmp/a\"} | stop:tool_calls error:none"
+      @"stop:tool_calls error:none"]
+    &(cut-outcomes "openai" &(openai-whole-call))
+    "a cut between the stop reason and [DONE] keeps the tool call and is no error")
+
+  (assert-equal test
+    &(same-outcomes "text:Hi | stop: error:none")
+    &(cut-outcomes "openai"
+                   "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}
+data: [DONE]
+")
+    "a cut after [DONE] is no error, even without a stop reason")
+
+  (assert-equal test
+    &[@"text:Checking. | tool:get_weather:{} | stop:tool_use error:none"
+      @"text:Checking. | stop:tool_use error:none"]
+    &(outcomes "anthropic" &(anthropic-tool-wire))
+    "a stream that ends normally has no error")
+
+  (assert-equal test
+    &(same-outcomes "text:Hello | stop: error:none")
+    &(outcomes "openai" &(openai-cut-off-wire))
+    "a response that just ends early leaves the stop reason empty and is no error")
+
+  (assert-equal test
+    &[true true true false false true true]
+    &[(stream-error-retryable? "anthropic" &(anthropic-error-line))
+      (stream-error-retryable? "openai" &(openai-error-line))
+      (stream-error-retryable? "gemini" &(sse "{\"error\":{\"code\":503}}"))
+      (stream-error-retryable? "openai" &(sse "{\"error\":{\"code\":400}}"))
+      (stream-error-retryable? "openai" &(sse "{\"error\":{\"code\":\"400\"}}"))
+      (stream-error-retryable? "openai" &(sse "{\"error\":{\"code\":\"1302\"}}"))
+      (stream-error-retryable? "openai"
+                               &(sse
+                                 "{\"error\":{\"code\":\"context_length_exceeded\"}}"))]
+    "retryable? judges an error event by the status it stands for")
 
   (assert-equal test
     &[@"{\"city\":\"Paris\"}"]
