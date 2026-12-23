@@ -75,6 +75,12 @@
 (defn make-cut-llm-stream [provider linebuf]
   (make-llm-stream-on (make-test-response-stream "" true false) provider linebuf))
 
+(defn make-split-llm-stream [provider linebuf more]
+  (make-llm-stream-on
+    (make-test-response-stream more false false)
+    provider
+    linebuf))
+
 (defn drained-body [payload]
   (let-do [rs (make-test-response-stream payload false false)
            drained (Client.drain-stream &rs)]
@@ -181,6 +187,10 @@
 (defn cut-outcomes [provider wire]
   [(drain-to-end (make-cut-llm-stream provider @wire) &poll-events)
    (drain-to-end (make-cut-llm-stream provider @wire) &poll-tokens)])
+
+(defn split-outcomes [provider wire more]
+  [(drain-to-end (make-split-llm-stream provider @wire more) &poll-events)
+   (drain-to-end (make-split-llm-stream provider @wire more) &poll-tokens)])
 
 (defn same-outcomes [outcome] [@outcome @outcome])
 
@@ -390,6 +400,15 @@ data: {\"type\":\"message_stop\"}
 (defn openai-error-line []
   (sse
     "{\"error\":{\"message\":\"The server had an error\",\"type\":\"server_error\",\"param\":null,\"code\":null}}"))
+
+(defn gemini-bare-error [] @"{
+  \"error\": {
+    \"code\": 503,
+    \"message\": \"The model is overloaded.\",
+    \"status\": \"UNAVAILABLE\"
+  }
+}
+")
 
 (defn openai-half-call []
   (sse
@@ -3263,6 +3282,57 @@ data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"LATE\"}]}}]}
     "a Gemini error event ends the stream under its own code")
 
   (assert-equal test
+    &[@"text:Hi | tool:ls:{} | stop: error:API error 503 (UNAVAILABLE): The model is overloaded."
+      @"text:Hi | stop: error:API error 503 (UNAVAILABLE): The model is overloaded."]
+    &(outcomes "gemini"
+               &(String.concat
+                 &[@"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hi\"},{\"functionCall\":{\"name\":\"ls\",\"args\":{}}}]}}]}
+"
+                   (gemini-bare-error)
+                   @"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"LATE\"}]}}]}
+"]))
+    "a Gemini error sent as bare JSON over several lines ends the stream too")
+
+  (assert-equal test
+    &(same-outcomes
+      "text:Hi | stop: error:API error 503 (UNAVAILABLE): The model is overloaded.")
+    &(split-outcomes "gemini"
+                     "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hi\"}]}}]}
+{
+  \"error\": {
+"
+                     "    \"code\": 503,
+    \"message\": \"The model is overloaded.\",
+    \"status\": \"UNAVAILABLE\"
+  }
+}")
+    "a bare Gemini error may come in two reads and without a last newline")
+
+  (assert-equal test
+    &[@"text:Hi | stop:STOP error:none"
+      @"text:Hi | stop:STOP error:API error 503 (UNAVAILABLE): The model is overloaded."]
+    &(outcomes "gemini"
+               &(String.concat
+                 &[@"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hi\"}]},\"finishReason\":\"STOP\"}]}
+"
+                   (gemini-bare-error)]))
+    "poll, which reads on after the finishReason, counts a bare Gemini error there")
+
+  (assert-equal test
+    &(same-outcomes
+      "text:Hi | text: there | text:! | stop: error:API error 503 (UNAVAILABLE): The model is overloaded.")
+    &(outcomes "gemini"
+               &(String.concat
+                 &[@"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hi\"}]}}]}
+{\"note\":{}}
+data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\" there\"}]}}]}
+{\"note\":
+data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"!\"}]}}]}
+"
+                   (gemini-bare-error)]))
+    "a bare Gemini object that is no error or not complete is skipped")
+
+  (assert-equal test
     &(same-outcomes
       "text:Hi | stop: error:API error 500 (error): the model runner stopped")
     &(outcomes "ollama" "{\"message\":{\"content\":\"Hi\"},\"done\":false}
@@ -3364,11 +3434,16 @@ data: [DONE]
     "a response that just ends early leaves the stop reason empty and is no error")
 
   (assert-equal test
-    &[true true true false]
+    &[true true true false false true true]
     &[(stream-error-retryable? "anthropic" &(anthropic-error-line))
       (stream-error-retryable? "openai" &(openai-error-line))
       (stream-error-retryable? "gemini" &(sse "{\"error\":{\"code\":503}}"))
-      (stream-error-retryable? "openai" &(sse "{\"error\":{\"code\":400}}"))]
+      (stream-error-retryable? "openai" &(sse "{\"error\":{\"code\":400}}"))
+      (stream-error-retryable? "openai" &(sse "{\"error\":{\"code\":\"400\"}}"))
+      (stream-error-retryable? "openai" &(sse "{\"error\":{\"code\":\"1302\"}}"))
+      (stream-error-retryable? "openai"
+                               &(sse
+                                 "{\"error\":{\"code\":\"context_length_exceeded\"}}"))]
     "retryable? judges an error event by the status it stands for")
 
   (assert-equal test

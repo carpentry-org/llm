@@ -16,5 +16,8 @@
                   (Maybe.Nothing) (break)
                   (Maybe.Just tok) (IO.print &tok)))
               (IO.println "")
+              (match-ref (LlmStream.error &stream)
+                (Maybe.Just e) (IO.errorln &(LLMError.str e))
+                (Maybe.Nothing) ())
               (LlmStream.close stream))
           (Result.Error e) (IO.errorln &(LLMError.str &e))))))

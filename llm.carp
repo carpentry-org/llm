@@ -604,11 +604,17 @@ array of content parts (OpenAI format).")
 (defn llm-json-maybe-str [j keys]
   (match (JSON.get-in j keys) (Maybe.Just v) (JSON.as-str &v) _ (Maybe.Nothing)))
 
-; the status an error inside a 200 stream stands for
+; the status an error inside a 200 stream stands for; LiteLLM sends a string
 (defn llm-stream-error-status [e]
   (match (llm-json-maybe-int e &[@"code"])
     (Maybe.Just code) code
-    _ (if (= &(llm-json-str e &[@"type"]) "overloaded_error") 529 500)))
+    _
+      (let [code (llm-json-str e &[@"code"])]
+        (cond
+          (Pattern.matches? #"^\d\d\d$" &code)
+            (Maybe.from (Int.from-string &code) 500)
+          (= &(llm-json-str e &[@"type"]) "overloaded_error") 529
+          500))))
 
 ; some OpenAI-compatible servers send a plain string, as Ollama does
 (defn llm-stream-error [provider j]
@@ -1535,7 +1541,7 @@ array of content parts (OpenAI format).")
         (llm-json-maybe-str &j &[@"candidates" @"0" @"finishReason"])
         (llm-json-maybe-int &j &[@"usageMetadata" @"promptTokenCount"])
         (llm-json-maybe-int &j &[@"usageMetadata" @"candidatesTokenCount"])
-        (llm-stream-error "gemini" &j)))))
+        (llm-stream-error "gemini" &(Result.from-success (JSON.parse line) j))))))
 
 (defn llm-known-provider? [name]
   (or (= name "openai")
@@ -1861,18 +1867,34 @@ stream early, if there was one; both pollers return `Nothing` either way.
    output-tokens Int
    error (Maybe LLMError)])
 
+; the end of the bare JSON at the start of `s`, the next event at the latest
+(defn llm-bare-json-end [s]
+  (match (JSON.parse s)
+    (Result.Success _) (String.length s)
+    (Result.Error e)
+      (match-ref (JSON.ParseError.kind &e)
+        (JSON.ParseErrorKind.TrailingContent) @(JSON.ParseError.position &e)
+        _ (Pattern.find #"\ndata:" s))))
+
 (defn llm-stream-extract-line [s]
   (let [buf (LlmStream.linebuf s)
         len (String.length buf)
         lf (String.index-of buf \newline)
         cr (String.index-of buf \return)
-        pos (cond (< cr 0) lf (< lf 0) cr (if (< cr lf) cr lf))]
+        ; a Gemini error can be bare JSON over several lines, without `data:`
+        bare (and (= (LlmStream.provider s) "gemini")
+                  (llm-byte-starts-with? buf "{"))
+        pos (cond
+          bare (llm-bare-json-end buf)
+          (< cr 0) lf
+          (< lf 0) cr
+          (if (< cr lf) cr lf))]
     ; a trailing CR may be the first half of a CRLF split across two reads
     (if (or (< pos 0) (and (= pos cr) (= (inc pos) len)))
       (Maybe.Nothing)
-      (let-do [skip (if (and (= pos cr)
-                             (= (String.char-at buf (inc pos)) \newline))
-                 2
+      (let-do [skip (cond
+                 bare 0
+                 (and (= pos cr) (= (String.char-at buf (inc pos)) \newline)) 2
                  1)
                line (String.byte-slice buf 0 pos)
                rest (String.byte-slice buf (+ pos skip) len)]

@@ -89,6 +89,9 @@ accumulated internally and emitted as complete `ToolCall` values:
                 (StreamEvent.ToolCallEvent tc)
                   (println* "tool: " (ToolCall.name tc)
                             " args: " (ToolCall.arguments tc)))))
+        (match-ref (LlmStream.error &stream)
+          (Maybe.Just e) (IO.errorln &(LLMError.str e))
+          (Maybe.Nothing) ())
         (LlmStream.close stream))
     (Result.Error e) (IO.errorln &(LLMError.str &e))))
 ```
