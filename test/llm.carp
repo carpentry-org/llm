@@ -39,7 +39,7 @@
     (TcpStream.close server)
     (TcpListener.close listener)
     (ResponseStream.init (Connection.Plain client)
-                         @""
+                         []
                          0
                          (Maybe.Nothing)
                          chunked
