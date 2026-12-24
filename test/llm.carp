@@ -3680,11 +3680,12 @@ data: [DONE]
         {\"functionResponse\":{\"name\":\"get_time\",\"response\":{\"tz\":\"CET\"}}}]}]" &(gemini-second-request &(gemini-two-old-calls-body)) "Gemini gets no IDs and signatures that it did not send")
 
   (assert-equal test
-    &[@"# #" @"f#1 f#2"]
+    &[@"# # #" @"f#1 f#2 f#3"]
     &(gemini-results
-      [(step-of [(call-of "f" "1") (call-of "f" "2")])
+      [(step-of [(call-of "f" "1") (call-of "f" "2") (call-of "f" "3")])
        (Message.tool-result "f" "x")
-       (Message.tool-result "f" "y")])
+       (Message.tool-result "f" "y")
+       (Message.tool-result "f" "z")])
     "Gemini results passed by name belong to the calls of that name in order")
 
   (assert-equal test

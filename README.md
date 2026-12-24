@@ -100,6 +100,7 @@ To send tool results back afterwards, keep the text and the calls, and make the
 assistant's message from them:
 
 ```clojure
+; leaves out the model's thinking, which is marked with `soh-prefix`
 (defn read-answer [stream]
   (let-do [text @""
            calls (the (Array ToolCall) [])]
@@ -108,7 +109,9 @@ assistant's message from them:
         (Maybe.Nothing) (break)
         (Maybe.Just evt)
           (match evt
-            (StreamEvent.Text tok) (set! text (String.append &text &tok))
+            (StreamEvent.Text tok)
+              (unless (String.starts-with? &tok &(soh-prefix))
+                (set! text (String.append &text &tok)))
             (StreamEvent.ToolCallEvent tc) (Array.push-back! &calls tc))))
     (Message.set-tool-calls (Message.assistant &text) calls)))
 ```
