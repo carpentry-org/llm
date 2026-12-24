@@ -76,7 +76,7 @@ plain HTTP works without OpenSSL.
   `chat-request-with-schema` fall back to a system prompt instruction.
   Best-effort, not guaranteed.
 - **Gemini**: Uses the `/v1beta` endpoint for tool support. Streaming uses
-  `:streamGenerateContent?alt=sse`. No call IDs on tool calls.
+  `:streamGenerateContent?alt=sse`. No call IDs on tool calls before Gemini 3.
 - **Ollama**: Runs over plain HTTP. Uses NDJSON for streaming (one JSON
   object per line) instead of SSE.")
 
