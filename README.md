@@ -96,6 +96,23 @@ accumulated internally and emitted as complete `ToolCall` values:
     (Result.Error e) (IO.errorln &(LLMError.str &e))))
 ```
 
+To send tool results back afterwards, keep the text and the calls, and make the
+assistant's message from them:
+
+```clojure
+(defn read-answer [stream]
+  (let-do [text @""
+           calls (the (Array ToolCall) [])]
+    (while-do true
+      (match (LlmStream.poll-event stream)
+        (Maybe.Nothing) (break)
+        (Maybe.Just evt)
+          (match evt
+            (StreamEvent.Text tok) (set! text (String.append &text &tok))
+            (StreamEvent.ToolCallEvent tc) (Array.push-back! &calls tc))))
+    (Message.set-tool-calls (Message.assistant &text) calls)))
+```
+
 ### Tool use
 
 ```clojure
@@ -124,6 +141,9 @@ tool call message and a tool result:
       req2 (LLM.chat-request-with-tools "gpt-4" msgs 256 0.7 @&tools)]
   (LLM.chat &config &req2))
 ```
+
+Pass the calls on as they came, which `Message.from-response` does. Gemini 3 and
+later put a `signature` on a call and refuse the follow-up request without it.
 
 ### Agentic tool-use loop
 

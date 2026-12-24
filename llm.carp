@@ -29,10 +29,11 @@ messages.")
 (doc ToolCall "represents a tool invocation from the model.
 
 - `id`: the provider-assigned call ID (used to correlate results back).
-  Empty for Gemini, which doesn't use call IDs.
+  Empty for Gemini models before Gemini 3.
 - `name`: the tool name the model is calling
 - `arguments`: the JSON-encoded argument object as a string
-- `signature`: Gemini's `thoughtSignature`, empty if there is none")
+- `signature`: Gemini's `thoughtSignature`, empty if there is none. Gemini 3
+  and later refuse a conversation whose calls come back without it.")
 (deftype ToolCall [id String
                    name String
                    arguments String
@@ -325,7 +326,9 @@ current time. See `parse-retry-after-at`.")
   (doc system "creates a system message.")
   (defn system [s] (Message.init (Role.System) @s [] @"" []))
 
-  (doc tool-result "creates a tool result message for the given tool call ID.")
+  (doc tool-result "creates a tool result message for the given tool call ID.
+For Gemini, the name of the function works too, as models before Gemini 3 have
+no IDs.")
   (defn tool-result [call-id content]
     (Message.init (Role.Tool) @content [] @call-id []))
 
@@ -1216,7 +1219,7 @@ array of content parts (OpenAI format).")
   (match-ref (Message.role m)
     (Role.Tool)
     ; Gemini: tool results must be role "user" with functionResponse parts.
-    ; tool-call-id stores the function name for Gemini (no call IDs).
+    ; tool-call-id is the function's name here, see `Gemini.result-part`.
     (let [content (match (JSON.parse (Message.content m))
             (Result.Success j) j
             _ (JSON.Str @(Message.content m)))
@@ -1242,14 +1245,21 @@ array of content parts (OpenAI format).")
             (the (Array (Box JSON)) []))
           fc-parts (Array.copy-map
             &(fn [tc]
-              (let [args-json (llm-tool-args-object (ToolCall.arguments tc))]
-                (Box.init
-                  (JSON.obj
-                    [(JSON.entry @"functionCall"
-                                 (JSON.obj
-                                   [(JSON.entry @"name"
-                                                (JSON.Str @(ToolCall.name tc)))
-                                    (JSON.entry @"args" args-json)]))]))))
+              (let [call [(JSON.entry @"name" (JSON.Str @(ToolCall.name tc)))
+                          (JSON.entry @"args"
+                                      (llm-tool-args-object (ToolCall.arguments tc)))]
+                    with-id (if (String.empty? (ToolCall.id tc))
+                      call
+                      (Array.push-back call
+                                       (JSON.entry @"id"
+                                                   (JSON.Str @(ToolCall.id tc)))))
+                    part [(JSON.entry @"functionCall" (JSON.obj with-id))]
+                    with-signature (if (String.empty? (ToolCall.signature tc))
+                      part
+                      (Array.push-back part
+                                       (JSON.entry @"thoughtSignature"
+                                                   (JSON.Str @(ToolCall.signature tc)))))]
+                (Box.init (JSON.obj with-signature))))
             (Message.tool-calls m))
           parts (Array.concat &[text-part fc-parts])]
       (JSON.obj
@@ -1277,15 +1287,91 @@ array of content parts (OpenAI format).")
          (JSON.entry @"parts" (JSON.Arr parts))]))))
 
 (defmodule Gemini
+  (hidden tool-call)
+  (private tool-call)
+  (defn tool-call [part]
+    (ToolCall.init
+      (llm-json-str part &[@"functionCall" @"id"])
+      (llm-json-str part &[@"functionCall" @"name"])
+      (match (JSON.get-in part &[@"functionCall" @"args"])
+        (Maybe.Just args) (llm-json-to-str &args)
+        _ @"{}")
+      (llm-json-str part &[@"thoughtSignature"])))
+
+  (hidden take-call!)
+  (private take-call!)
+  ; takes the call with this ID, or else with this name, out of `calls`
+  (defn take-call! [calls key]
+    (let [by-id (Array.find-index &(fn [tc] (= (ToolCall.id tc) key)) calls)
+          found (if (Maybe.just? &by-id)
+            by-id
+            (Array.find-index &(fn [tc] (= (ToolCall.name tc) key)) calls))]
+      (match found
+        (Maybe.Just n)
+          (do
+            (for [i n (dec (Array.length calls))] (Array.swap! calls i (inc i)))
+            (Array.pop-back! calls))
+        _ (ToolCall.init @"" @key @"" @""))))
+
+  (hidden result-part)
+  (private result-part)
+  (defn result-part [m tc]
+    (let [named (Message.set-tool-call-id @m @(ToolCall.name tc))
+          part (Maybe.from
+            (JSON.get-in &(gemini-message-to-json &named) &[@"parts" @"0"])
+            (JSON.Null))]
+      (if (String.empty? (ToolCall.id tc))
+        part
+        (JSON.set-in part
+                     &[@"functionResponse" @"id"]
+                     (JSON.Str @(ToolCall.id tc))))))
+
+  (hidden results-at)
+  (private results-at)
+  ; the parts for the tool results in a row from `i` on
+  (defn results-at [msgs i calls]
+    (let-do [parts (the (Array (Box JSON)) [])
+             n i]
+      (while-do (and (< n (Array.length msgs))
+                     (match-ref (Message.role (Array.unsafe-nth msgs n))
+                       (Role.Tool) true
+                       _ false))
+        (let [m (Array.unsafe-nth msgs n)
+              tc (Gemini.take-call! calls (Message.tool-call-id m))]
+          (Array.push-back! &parts (Box.init (Gemini.result-part m &tc))))
+        (set! n (inc n)))
+      parts))
+
+  (hidden contents)
+  (private contents)
+  (defn contents [msgs]
+    (let-do [out (the (Array (Box JSON)) [])
+             calls (the (Array ToolCall) [])
+             i 0]
+      (while-do (< i (Array.length msgs))
+        (let-do [m (Array.unsafe-nth msgs i)
+                 results (Gemini.results-at msgs i &calls)]
+          (if (Array.empty? &results)
+            (do
+              (unless (Array.empty? (Message.tool-calls m))
+                (set! calls @(Message.tool-calls m)))
+              (Array.push-back! &out (Box.init (gemini-message-to-json m)))
+              (set! i (inc i)))
+            (do
+              (set! i (+ i (Array.length &results)))
+              (Array.push-back! &out
+                                (Box.init
+                                  (JSON.obj
+                                    [(JSON.entry @"role" (JSON.Str @"user"))
+                                     (JSON.entry @"parts" (JSON.Arr results))])))))))
+      out))
+
   (hidden body)
   (private body)
   (defn body [req include-tools?]
     (let [non-system (the (Array Message)
                           (llm-filter-non-system (LLMRequest.messages req)))
-          contents (JSON.Arr
-            (Array.copy-map
-              &(fn [m] (Box.init (gemini-message-to-json m)))
-              &non-system))
+          contents (JSON.Arr (Gemini.contents &non-system))
           gen-base [(JSON.entry @"maxOutputTokens"
                                 (JSON.Num
                                   (Double.from-int @(LLMRequest.max-tokens req))))
@@ -1380,20 +1466,7 @@ array of content parts (OpenAI format).")
                                       _ false))
                                   &boxes)]
                             (Array.copy-map
-                              &(fn [bx]
-                                (let [fc (Box.peek bx)]
-                                  (ToolCall.init @""
-                                                 ; Gemini doesn't use call IDs
-                                                 (llm-json-str fc
-                                                               &[@"functionCall"
-                                                                 @"name"])
-                                                 (match (JSON.get-in fc
-                                                                     &[@"functionCall"
-                                                                       @"args"])
-                                                   (Maybe.Just args)
-                                                     (llm-json-to-str &args)
-                                                   _ @"{}")
-                                                 @"")))
+                              &(fn [bx] (Gemini.tool-call (Box.peek bx)))
                               &fc-parts))
                         _ [])
                     _ [])
@@ -1491,21 +1564,10 @@ array of content parts (OpenAI format).")
                                   (let [part (Box.peek (Array.unsafe-nth &boxes
                                                                          i))]
                                     (match (JSON.get part "functionCall")
-                                      (Maybe.Just fc)
+                                      (Maybe.Just _)
                                         (set! chunks
                                               (Array.push-back chunks
-                                                               (StreamChunk.ChunkToolFull
-                                                                 (ToolCall.init @""
-                                                                                (llm-json-str part
-                                                                                              &[@"functionCall"
-                                                                                                @"name"])
-                                                                                (match (JSON.get &fc
-                                                                                                 "args")
-                                                                                  (Maybe.Just a)
-                                                                                    (llm-json-to-str &a)
-                                                                                  _
-                                                                                    @"{}")
-                                                                                @""))))
+                                                               (StreamChunk.ChunkToolFull (Gemini.tool-call part))))
                                       _
                                         (let [tok (llm-json-str part &[@"text"])
                                               is-thought (Gemini.thought? part)]
@@ -2039,8 +2101,8 @@ tool calls in a single response) are fully supported. Events are returned one
 at a time, in wire order; a chunk carrying several parts (Gemini) yields one
 event per part rather than only the first.
 
-Gemini does not provide tool call IDs, so `ToolCall` values from Gemini
-streams will have an empty string as their ID.
+`ToolCall` values from Gemini models before Gemini 3 have an empty string as
+their ID.
 
 Once it returns `Nothing`, `stop-reason`, `input-tokens` and `output-tokens`
 say why the response ended and what it cost, and `error` whether it failed. If

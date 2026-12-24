@@ -394,6 +394,12 @@ data: {\"type\":\"message_stop\"}
 (defn gemini-no-args-body []
   @"{\"candidates\": [{\"content\": {\"parts\": [{\"functionCall\": {\"name\": \"get_time\"}}],\"role\": \"model\"},\"finishReason\": \"STOP\",\"index\": 0}],\"modelVersion\": \"gemini-2.0-flash\"}")
 
+(defn gemini-two-calls-body []
+  @"{\"candidates\": [{\"content\": {\"parts\": [{\"functionCall\": {\"name\": \"get_weather\",\"args\": {\"city\": \"Paris\"},\"id\": \"id-1\"},\"thoughtSignature\": \"c2ln/+==\"},{\"functionCall\": {\"name\": \"get_time\",\"args\": {\"tz\": \"CET\"},\"id\": \"id-2\"}}],\"role\": \"model\"},\"finishReason\": \"STOP\",\"index\": 0}],\"modelVersion\": \"gemini-3-pro\"}")
+
+(defn gemini-two-old-calls-body []
+  @"{\"candidates\": [{\"content\": {\"parts\": [{\"functionCall\": {\"name\": \"get_weather\",\"args\": {\"city\": \"Paris\"}}},{\"functionCall\": {\"name\": \"get_time\",\"args\": {\"tz\": \"CET\"}}}],\"role\": \"model\"},\"finishReason\": \"STOP\",\"index\": 0}],\"modelVersion\": \"gemini-2.0-flash\"}")
+
 (defn sse [body]
   (String.concat &[@"data: " @body (String.from-chars &[\newline])]))
 
@@ -464,6 +470,58 @@ data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\"
     (match (JSON.parse &(llm-build-body provider &req))
       (Result.Success j) (json-at &j path)
       _ @"<unparseable>")))
+
+; compares JSON without the order of object members
+(defn assert-json [state expected actual descr]
+  (let [same (match (JSON.parse expected)
+          (Result.Success e)
+            (match (JSON.parse actual) (Result.Success a) (= &e &a) _ false)
+          _ false)]
+    (assert-equal state expected (if same expected actual) descr)))
+
+(defn marks-of [calls]
+  (Array.copy-map
+    &(fn [tc] (String.concat &[@(ToolCall.id tc) @"/" @(ToolCall.signature tc)]))
+    calls))
+
+(defn gemini-contents [msgs]
+  (match (JSON.parse
+      &(Gemini.build-request &(LLM.chat-request "m" msgs 100 0.5)))
+    (Result.Success j) (json-at &j &[@"contents"])
+    _ @"<unparseable>"))
+
+(defn gemini-second-request [body]
+  (match (llm-parse-success "gemini" body)
+    (Result.Success r)
+      (let [handler (fn [tc] @(ToolCall.arguments tc))]
+        (gemini-contents (llm-apply-loop-step [(Message.user "q")] &r &handler)))
+    _ @"<unparseable>"))
+
+(defn step-of [calls] (Message.init (Role.Assistant) @"" calls @"" []))
+
+(defn call-of [name id] (ToolCall.init @id @name @"{}" @""))
+
+(defn result-name-and-id [part]
+  (String.concat
+    &[(llm-json-str part &[@"functionResponse" @"name"])
+      @"#"
+      (llm-json-str part &[@"functionResponse" @"id"])]))
+
+; one string per content, with name#ID for a result and # for any other part
+(defn gemini-results [msgs]
+  (match (JSON.parse &(gemini-contents msgs))
+    (Result.Success (JSON.Arr contents))
+      (Array.copy-map
+        &(fn [content]
+          (match (JSON.get (Box.peek content) "parts")
+            (Maybe.Just (JSON.Arr parts))
+              (String.join " "
+                           &(Array.copy-map
+                             &(fn [part] (result-name-and-id (Box.peek part)))
+                             &parts))
+            _ @"<no parts>"))
+        &contents)
+    _ []))
 
 (defn token-limit-fields [body]
   (match (JSON.parse body)
@@ -3584,6 +3642,112 @@ data: [DONE]
       @"{\"result\":[1]}"]
     &(Array.copy-map &gemini-result-of &[@"22" @"true" @"\"x\"" @"[1]"])
     "Gemini wraps a tool result that is JSON but not an object in a result object")
+
+  (assert-equal test
+    &[@"id-1/c2ln/+==" @"id-2/"]
+    &(marks-of &(parsed-calls "gemini" &(gemini-two-calls-body)))
+    "Gemini parse-response reads the ID and the signature of a call")
+
+  (assert-equal test
+    &[@"id-1/c2ln/+==" @"id-2/"]
+    &(marks-of &(streamed-calls "gemini" (sse &(gemini-two-calls-body))))
+    "poll-event reads the ID and the signature of a Gemini call")
+
+  (assert-equal test
+    &[@"/" @"/"]
+    &(marks-of &(parsed-calls "gemini" &(gemini-two-old-calls-body)))
+    "Gemini parse-response leaves the ID and the signature empty without them")
+
+  (assert-equal test
+    &[@"/" @"/"]
+    &(marks-of &(streamed-calls "gemini" (sse &(gemini-two-old-calls-body))))
+    "poll-event leaves the ID and the signature of a Gemini call empty without them")
+
+  (assert-json test "[{\"role\":\"user\",\"parts\":[{\"text\":\"q\"}]},
+      {\"role\":\"model\",\"parts\":[
+        {\"functionCall\":{\"id\":\"id-1\",\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}},\"thoughtSignature\":\"c2ln/+==\"},
+        {\"functionCall\":{\"id\":\"id-2\",\"name\":\"get_time\",\"args\":{\"tz\":\"CET\"}}}]},
+      {\"role\":\"user\",\"parts\":[
+        {\"functionResponse\":{\"id\":\"id-1\",\"name\":\"get_weather\",\"response\":{\"city\":\"Paris\"}}},
+        {\"functionResponse\":{\"id\":\"id-2\",\"name\":\"get_time\",\"response\":{\"tz\":\"CET\"}}}]}]" &(gemini-second-request &(gemini-two-calls-body)) "Gemini gets the IDs and the signature back, and all results in one content")
+
+  (assert-json test "[{\"role\":\"user\",\"parts\":[{\"text\":\"q\"}]},
+      {\"role\":\"model\",\"parts\":[
+        {\"functionCall\":{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}},
+        {\"functionCall\":{\"name\":\"get_time\",\"args\":{\"tz\":\"CET\"}}}]},
+      {\"role\":\"user\",\"parts\":[
+        {\"functionResponse\":{\"name\":\"get_weather\",\"response\":{\"city\":\"Paris\"}}},
+        {\"functionResponse\":{\"name\":\"get_time\",\"response\":{\"tz\":\"CET\"}}}]}]" &(gemini-second-request &(gemini-two-old-calls-body)) "Gemini gets no IDs and signatures that it did not send")
+
+  (assert-equal test
+    &[@"# #" @"f#1 f#2"]
+    &(gemini-results
+      [(step-of [(call-of "f" "1") (call-of "f" "2")])
+       (Message.tool-result "f" "x")
+       (Message.tool-result "f" "y")])
+    "Gemini results passed by name belong to the calls of that name in order")
+
+  (assert-equal test
+    &[@"# #" @"b#a a#b"]
+    &(gemini-results
+      [(step-of [(call-of "a" "b") (call-of "b" "a")])
+       (Message.tool-result "a" "x")
+       (Message.tool-result "b" "y")])
+    "Gemini results are looked up by ID before name and keep their order")
+
+  (assert-equal test
+    &[@"# #" @"f# g#"]
+    &(gemini-results
+      [(step-of [(call-of "f" "") (call-of "g" "")])
+       (Message.tool-result "" "x")
+       (Message.tool-result "" "y")])
+    "Gemini results passed with an empty ID belong to the calls without one in order")
+
+  (assert-equal test
+    &[@"# #" @"f#1" @"#" @"f#3"]
+    &(gemini-results
+      [(step-of [(call-of "f" "1") (call-of "f" "2")])
+       (Message.tool-result "f" "x")
+       (step-of [(call-of "f" "3")])
+       (Message.tool-result "f" "y")])
+    "a Gemini result belongs to a call of the step before it")
+
+  (assert-equal test
+    &[@"# #" @"f#1" @"#" @"f#2" @"#"]
+    &(gemini-results
+      [(step-of [(call-of "f" "1") (call-of "f" "2")])
+       (Message.tool-result "f" "x")
+       (Message.user "wait")
+       (Message.tool-result "f" "y")
+       (Message.user "go on")])
+    "a user message between or after Gemini results is a content of its own")
+
+  (assert-equal test
+    &[@"#" @"g#"]
+    &(gemini-results
+      [(step-of [(call-of "f" "1")]) (Message.tool-result "g" "x")])
+    "a Gemini result that fits no call sends its tool-call-id as the name")
+
+  (assert-json test
+               "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]}"
+               &(sent-back "openai"
+                           [(ToolCall.init @"1" @"f" @"{}" @"c2ln")]
+                           &[@"messages" @"1"])
+               "OpenAI gets no signature")
+
+  (assert-json test
+               "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":{}}}]}"
+               &(sent-back "ollama"
+                           [(ToolCall.init @"1" @"f" @"{}" @"c2ln")]
+                           &[@"messages" @"1"])
+               "Ollama gets no signature")
+
+  (assert-json test
+               "{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"1\",\"name\":\"f\",\"input\":{}}]}"
+               &(sent-back "anthropic"
+                           [(ToolCall.init @"1" @"f" @"{}" @"c2ln")]
+                           &[@"messages" @"1"])
+               "Anthropic gets no signature")
 
   (assert-equal test
     1
