@@ -31,10 +31,12 @@ messages.")
 - `id`: the provider-assigned call ID (used to correlate results back).
   Empty for Gemini, which doesn't use call IDs.
 - `name`: the tool name the model is calling
-- `arguments`: the JSON-encoded argument object as a string")
+- `arguments`: the JSON-encoded argument object as a string
+- `signature`: Gemini's `thoughtSignature`, empty if there is none")
 (deftype ToolCall [id String
                    name String
-                   arguments String])
+                   arguments String
+                   signature String])
 
 (doc Message "a single chat message in a conversation.
 
@@ -415,7 +417,8 @@ array of content parts (OpenAI format).")
                                    (match (JSON.as-str &args)
                                      (Maybe.Just s) s
                                      _ (llm-json-to-str &args))
-                                 _ @""))))
+                                 _ @"")
+                               @"")))
             &boxes)
         _ [])
     _ []))
@@ -963,7 +966,8 @@ array of content parts (OpenAI format).")
                                              (match (JSON.get tc "input")
                                                (Maybe.Just inp)
                                                  (llm-json-to-str &inp)
-                                               _ @""))))
+                                               _ @"")
+                                             @"")))
                           &calls))
                     _ [])
                 _ [])
@@ -1388,7 +1392,8 @@ array of content parts (OpenAI format).")
                                                                        @"args"])
                                                    (Maybe.Just args)
                                                      (llm-json-to-str &args)
-                                                   _ @"{}"))))
+                                                   _ @"{}")
+                                                 @"")))
                               &fc-parts))
                         _ [])
                     _ [])
@@ -1499,7 +1504,8 @@ array of content parts (OpenAI format).")
                                                                                   (Maybe.Just a)
                                                                                     (llm-json-to-str &a)
                                                                                   _
-                                                                                    @"{}")))))
+                                                                                    @"{}")
+                                                                                @""))))
                                       _
                                         (let [tok (llm-json-str part &[@"text"])
                                               is-thought (Gemini.thought? part)]
@@ -1949,7 +1955,8 @@ stream early, if there was one; both pollers return `Nothing` either way.
   (when (> (String.length (LlmStream.tc-id s)) 0)
     (let-do [tc (ToolCall.init @(LlmStream.tc-id s)
                                @(LlmStream.tc-name s)
-                               (llm-tool-args-text (LlmStream.tc-args s)))]
+                               (llm-tool-args-text (LlmStream.tc-args s))
+                               @"")]
       (llm-enqueue-event s (StreamEvent.ToolCallEvent tc))
       (LlmStream.set-tc-id! s @"")
       (LlmStream.set-tc-name! s @"")
