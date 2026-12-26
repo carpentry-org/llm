@@ -30,6 +30,13 @@ plain HTTP works without OpenSSL.
     (Result.Error e) (IO.errorln &(LLMError.str &e))))
 ```
 
+The last argument is the temperature. A negative one leaves it out, for models
+that refuse any value but their default, such as Claude 4.7 and later:
+
+```clojure
+(LLM.chat-request "claude-opus-5-6" msgs 1024 -1.0)
+```
+
 ### Switching providers
 
 The same `LLM.chat` works against any provider — just change the config

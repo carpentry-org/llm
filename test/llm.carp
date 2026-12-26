@@ -533,6 +533,27 @@ data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\"
           (json-at &j &[@"max_tokens"])])
     _ @"<unparseable>"))
 
+(defn temperature-at [provider path temperature]
+  (match (JSON.parse
+      &(llm-build-body provider
+                       &(LLM.chat-request "m"
+                                          [(Message.user "hi")]
+                                          100
+                                          temperature)))
+    (Result.Success j) (json-at &j path)
+    _ @"<unparseable>"))
+
+(defn temperatures-sent [temperature]
+  (String.join " "
+               &[(temperature-at "openai" &[@"temperature"] temperature)
+                 (temperature-at "anthropic" &[@"temperature"] temperature)
+                 (temperature-at "ollama"
+                                 &[@"options" @"temperature"]
+                                 temperature)
+                 (temperature-at "gemini"
+                                 &[@"generationConfig" @"temperature"]
+                                 temperature)]))
+
 (defn gemini-result-of [content]
   (json-at
     &(gemini-message-to-json &(Message.tool-result "f" content))
@@ -1019,6 +1040,16 @@ data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\"
                   (Maybe.Nothing) true))))
         _ false))
     "OpenAI build-request omits sampling params when unset")
+
+  (assert-equal test
+    "<missing> <missing> <missing> <missing>"
+    &(temperatures-sent -1.0)
+    "a negative temperature is left out of the request")
+
+  (assert-equal test
+    "0 0 0 0"
+    &(temperatures-sent 0.0)
+    "a temperature of 0 is sent")
 
   (assert-true test
     (let [req (LLMRequest.set-top-p
