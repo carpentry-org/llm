@@ -79,7 +79,8 @@ to set optional sampling parameters (e.g. `(LLMRequest.set-top-p req 0.9)`).
 - `model`: provider-specific model identifier
 - `messages`: the conversation history
 - `max-tokens`: maximum output tokens
-- `temperature`: sampling temperature (0.0 to 2.0)
+- `temperature`: sampling temperature (0.0 to 2.0); negative means unset.
+  Some models refuse any value but their default.
 - `tools`: tool definitions (empty array if none)
 - `format-mode`: `format-text`, `format-json`, or `format-json-schema`
 - `format-schema`: JSON schema for structured output (used when mode is
@@ -562,6 +563,13 @@ array of content parts (OpenAI format).")
 (defn llm-json-to-str [j]
   (match (JSON.str j) (Result.Success s) s (Result.Error _) @""))
 
+(defn llm-add-temperature [entries req]
+  (if (>= @(LLMRequest.temperature req) 0.0)
+    (Array.push-back entries
+                     (JSON.entry @"temperature"
+                                 (JSON.Num @(LLMRequest.temperature req))))
+    entries))
+
 (defn llm-json-parse [s]
   (match (JSON.parse s)
     (Result.Success j) (Result.Success j)
@@ -689,9 +697,7 @@ array of content parts (OpenAI format).")
                 (JSON.entry @"messages" msgs)
                 (JSON.entry @"max_completion_tokens"
                             (JSON.Num
-                              (Double.from-int @(LLMRequest.max-tokens req))))
-                (JSON.entry @"temperature"
-                            (JSON.Num @(LLMRequest.temperature req)))]
+                              (Double.from-int @(LLMRequest.max-tokens req))))]
           with-stream (if stream?
             (Array.concat
               &[base
@@ -730,7 +736,7 @@ array of content parts (OpenAI format).")
                              (JSON.entry @"seed"
                                          (JSON.Num (Double.from-int @(LLMRequest.seed req)))))
             with-pres)]
-      (llm-json-to-str &(JSON.obj entries))))
+      (llm-json-to-str &(JSON.obj (llm-add-temperature entries req)))))
 
   (defn build-request [req] (OpenAI.body req false))
 
@@ -890,9 +896,7 @@ array of content parts (OpenAI format).")
                 (JSON.entry @"messages" msgs)
                 (JSON.entry @"max_tokens"
                             (JSON.Num
-                              (Double.from-int @(LLMRequest.max-tokens req))))
-                (JSON.entry @"temperature"
-                            (JSON.Num @(LLMRequest.temperature req)))]
+                              (Double.from-int @(LLMRequest.max-tokens req))))]
           with-stream (if stream?
             (Array.push-back base (JSON.entry @"stream" (JSON.Bool true)))
             base)
@@ -928,7 +932,7 @@ array of content parts (OpenAI format).")
                                          (JSON.Num
                                            (Double.from-int @(LLMRequest.top-k req)))))
             with-top-p)]
-      (llm-json-to-str &(JSON.obj entries))))
+      (llm-json-to-str &(JSON.obj (llm-add-temperature entries req)))))
 
   (defn build-request [req] (Anthropic.body req false))
 
@@ -1078,9 +1082,7 @@ array of content parts (OpenAI format).")
               (LLMRequest.messages req)))
           opt-base [(JSON.entry @"num_predict"
                                 (JSON.Num
-                                  (Double.from-int @(LLMRequest.max-tokens req))))
-                    (JSON.entry @"temperature"
-                                (JSON.Num @(LLMRequest.temperature req)))]
+                                  (Double.from-int @(LLMRequest.max-tokens req))))]
           opt-with-top-p (if (>= @(LLMRequest.top-p req) 0.0)
             (Array.push-back opt-base
                              (JSON.entry @"top_p"
@@ -1107,7 +1109,7 @@ array of content parts (OpenAI format).")
                              (JSON.entry @"seed"
                                          (JSON.Num (Double.from-int @(LLMRequest.seed req)))))
             opt-with-pres)
-          opts (JSON.obj opt-entries)
+          opts (JSON.obj (llm-add-temperature opt-entries req))
           base [(JSON.entry @"model" (JSON.Str @(LLMRequest.model req)))
                 (JSON.entry @"messages" msgs)
                 (JSON.entry @"stream" (JSON.Bool stream?))
@@ -1374,9 +1376,7 @@ array of content parts (OpenAI format).")
           contents (JSON.Arr (Gemini.contents &non-system))
           gen-base [(JSON.entry @"maxOutputTokens"
                                 (JSON.Num
-                                  (Double.from-int @(LLMRequest.max-tokens req))))
-                    (JSON.entry @"temperature"
-                                (JSON.Num @(LLMRequest.temperature req)))]
+                                  (Double.from-int @(LLMRequest.max-tokens req))))]
           gen-with-top-p (if (>= @(LLMRequest.top-p req) 0.0)
             (Array.push-back gen-base
                              (JSON.entry @"topP"
@@ -1398,7 +1398,7 @@ array of content parts (OpenAI format).")
                              (JSON.entry @"responseSchema"
                                          @(LLMRequest.format-schema req)))
             gen-with-mime)
-          gen-config (JSON.obj gen-entries)
+          gen-config (JSON.obj (llm-add-temperature gen-entries req))
           base [(JSON.entry @"contents" contents)
                 (JSON.entry @"generationConfig" gen-config)]
           with-sys (match (llm-system-text (LLMRequest.messages req))
