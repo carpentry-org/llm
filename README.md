@@ -37,6 +37,14 @@ that refuse any value but their default, such as Claude 4.7 and later:
 (LLM.chat-request "claude-opus-5-6" msgs 1024 -1.0)
 ```
 
+Anthropic also refuses a temperature and a top-p in the same request, so there a
+top-p needs a negative temperature. Claude 4.7 and later accept only 0.99 for it,
+and no top-k:
+
+```clojure
+(LLMRequest.set-top-p (LLM.chat-request "claude-opus-5-6" msgs 1024 -1.0) 0.99)
+```
+
 ### Switching providers
 
 The same `LLM.chat` works against any provider — just change the config
@@ -282,6 +290,8 @@ applies per request, not to the loop as a whole.
 | `Message.tool-result call-id content` | Tool result message (for follow-ups) |
 | `Message.from-response &r` | Convert an `LLMResponse` to an assistant message for history |
 
+A negative `temp` means unset.
+
 ### Sending
 
 | Function | Purpose |
@@ -301,6 +311,8 @@ applies per request, not to the loop as a whole.
 | `LLM.chat-stream-with-retry config req policy` | `chat-stream`, retrying the initial response |
 | `LLM.embed-with-retry config req policy` | `embed`, retrying per the `RetryPolicy` |
 | `LlmStream.close stream` | Close the underlying connection |
+
+A negative `temp` means unset.
 
 ### Errors
 

@@ -533,24 +533,23 @@ data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\"
           (json-at &j &[@"max_tokens"])])
     _ @"<unparseable>"))
 
-(defn temperature-at [provider path temperature]
+(defn temperature-at [build provider path temperature]
   (match (JSON.parse
-      &(llm-build-body provider
-                       &(LLM.chat-request "m"
-                                          [(Message.user "hi")]
-                                          100
-                                          temperature)))
+      &(~build provider
+               &(LLM.chat-request "m" [(Message.user "hi")] 100 temperature)))
     (Result.Success j) (json-at &j path)
     _ @"<unparseable>"))
 
-(defn temperatures-sent [temperature]
+(defn temperatures-sent [build temperature]
   (String.join " "
-               &[(temperature-at "openai" &[@"temperature"] temperature)
-                 (temperature-at "anthropic" &[@"temperature"] temperature)
-                 (temperature-at "ollama"
+               &[(temperature-at build "openai" &[@"temperature"] temperature)
+                 (temperature-at build "anthropic" &[@"temperature"] temperature)
+                 (temperature-at build
+                                 "ollama"
                                  &[@"options" @"temperature"]
                                  temperature)
-                 (temperature-at "gemini"
+                 (temperature-at build
+                                 "gemini"
                                  &[@"generationConfig" @"temperature"]
                                  temperature)]))
 
@@ -1043,12 +1042,17 @@ data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\"
 
   (assert-equal test
     "<missing> <missing> <missing> <missing>"
-    &(temperatures-sent -1.0)
+    &(temperatures-sent &llm-build-body -1.0)
     "a negative temperature is left out of the request")
 
   (assert-equal test
+    "<missing> <missing> <missing> <missing>"
+    &(temperatures-sent &llm-build-stream-body -1.0)
+    "a negative temperature is left out of a streaming request")
+
+  (assert-equal test
     "0 0 0 0"
-    &(temperatures-sent 0.0)
+    &(temperatures-sent &llm-build-body 0.0)
     "a temperature of 0 is sent")
 
   (assert-true test

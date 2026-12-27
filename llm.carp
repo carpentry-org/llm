@@ -86,9 +86,12 @@ to set optional sampling parameters (e.g. `(LLMRequest.set-top-p req 0.9)`).
 - `format-schema`: JSON schema for structured output (used when mode is
   `format-json-schema`)
 - `top-p`: nucleus sampling threshold (0.0 to 1.0); negative means unset.
-  Supported by all providers.
+  Supported by all providers, but some models limit its values.
+  Anthropic refuses it together with a temperature, so make `temperature`
+  negative there. Claude 4.7 and later accept only 0.99.
 - `top-k`: top-k sampling (positive integer); negative means unset.
-  Supported by Anthropic, Ollama, and Gemini (ignored by OpenAI).
+  Supported by Ollama, Gemini, and Anthropic's models before Claude 4.7;
+  later ones refuse it. Ignored by OpenAI.
 - `frequency-penalty`: penalise repeated tokens (-2.0 to 2.0); values
   below -3.0 mean unset. Supported by OpenAI and Ollama.
 - `presence-penalty`: penalise tokens already present (-2.0 to 2.0);
@@ -1800,7 +1803,8 @@ key (pass empty string for none).")
                          @api-key
                          @""))
 
-  (doc chat-request "creates an LLM request without tools.")
+  (doc chat-request "creates an LLM request without tools. A negative
+`temperature` means unset.")
   (defn chat-request [model messages max-tokens temperature]
     (LLMRequest.init @model
                      messages
@@ -1815,7 +1819,8 @@ key (pass empty string for none).")
                      -100.0
                      -1))
 
-  (doc chat-request-with-tools "creates an LLM request with tool definitions.")
+  (doc chat-request-with-tools "creates an LLM request with tool definitions.
+A negative `temperature` means unset.")
   (defn chat-request-with-tools [model messages max-tokens temperature tools]
     (LLMRequest.init @model
                      messages
@@ -1831,6 +1836,7 @@ key (pass empty string for none).")
                      -1))
 
   (doc chat-request-json "creates an LLM request that asks for a JSON response.
+A negative `temperature` means unset.
 
 Note: Anthropic has no native JSON mode, so this falls back to a system prompt
 instruction (best-effort, not guaranteed). All other providers use their native
@@ -1850,7 +1856,8 @@ JSON mode.")
                      -1))
 
   (doc chat-request-with-schema "creates an LLM request constrained to a JSON
-schema. The schema is a JSON value (use the `JSON` constructors).")
+schema. The schema is a JSON value (use the `JSON` constructors). A negative
+`temperature` means unset.")
   (defn chat-request-with-schema [model messages max-tokens temperature schema]
     (LLMRequest.init @model
                      messages
@@ -2242,7 +2249,8 @@ and server errors.")
 (defmodule LLM
   (doc chat-loop-with-retry "runs an agentic tool-use loop in which every
 request retries according to `policy`. The policy applies per request, not to
-the loop as a whole. See `chat-loop` for the arguments and the return value.")
+the loop as a whole. A negative `temperature` means unset. See `chat-loop` for
+the arguments and the return value.")
   (defn chat-loop-with-retry [config
                               model
                               messages
@@ -2277,7 +2285,7 @@ the loop as a whole. See `chat-loop` for the arguments and the return value.")
   (doc chat-loop "runs an agentic tool-use loop. Calls `chat` with the given
 tools, invokes `handler` for each tool call in the response, appends tool
 results to the conversation, and repeats until the model stops calling tools
-or `max-iters` iterations are reached.
+or `max-iters` iterations are reached. A negative `temperature` means unset.
 
 The handler receives a `(Ref ToolCall)` and returns the tool result as a
 `String`.
