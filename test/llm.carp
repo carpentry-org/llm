@@ -23,7 +23,7 @@
 (defn crlf [] (String.from-chars &[\return \newline]))
 
 (defn headerless-response []
-  (Response.init 503 @"Service Unavailable" @"HTTP/1.1" [] {} @""))
+  (Response.init 503 @"Service Unavailable" @"HTTP/1.1" [] {} []))
 
 (defn retry-after-response [v]
   (Response.set-headers (headerless-response) {@"Retry-After" [@v]}))
@@ -52,7 +52,7 @@
                                         @"1.1"
                                         (the (Array Cookie) [])
                                         (the (Map String (Array String)) {})
-                                        @""))))
+                                        []))))
 
 (defn make-llm-stream-on [rs provider linebuf]
   (LlmStream.init rs
